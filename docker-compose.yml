@@ -1,0 +1,24 @@
+services:
+  monitor-bot:
+    build:
+      context: .
+      # Descarga siempre la última node:26-trixie-slim al reconstruir (parches de seguridad).
+      pull: true
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      # Tiene prioridad sobre .env: el estado debe vivir siempre en el volumen.
+      DATA_DIR: /app/data
+    # Deja tiempo al bot para terminar el ciclo en curso antes de pararlo.
+    stop_grace_period: 10s
+    volumes:
+      - monitor-data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  monitor-data:

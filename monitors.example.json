@@ -1,0 +1,18 @@
+{
+  "monitors": [
+    "https://miservidor1.com",
+    {
+      "url": "https://api.miweb.com/health",
+      "name": "API",
+      "expectStatus": [200],
+      "keyword": "\"status\":\"ok\"",
+      "timeout": 5000
+    },
+    {
+      "url": "https://intranet.miweb.com",
+      "name": "Intranet (detrás de login)",
+      "expectStatus": [200, 401],
+      "method": "HEAD"
+    }
+  ]
+}

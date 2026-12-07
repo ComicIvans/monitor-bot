@@ -1,0 +1,29 @@
+version: 2
+updates:
+  # pnpm usa el ecosistema "npm" de Dependabot. Para las actualizaciones de versión, GitHub espera
+  # 3 días antes de proponerlas, más que los 1440 min de minimumReleaseAge de pnpm. Las de
+  # SEGURIDAD se abren al momento: su PR puede fallar con ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION
+  # hasta que las versiones bloqueadas cumplan un día; entonces basta con relanzar el CI.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      dependencies:
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+  # Imagen base del Dockerfile (node:26-trixie-slim). Las versiones mayores de Node se suben a mano,
+  # a la vez en los dos FROM, la matriz de ci.yml y el README, para que el CI las pruebe.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]

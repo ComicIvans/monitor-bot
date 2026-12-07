@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Sin "version": la toma de "packageManager" en package.json.
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm --version
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm audit --prod
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker build -t monitor-bot:ci .
+      # Sin configuración debe salir con error explicando qué falta (y no quedarse colgado).
+      - run: |
+          set +e
+          out=$(timeout 30 docker run --rm monitor-bot:ci 2>&1)
+          code=$?
+          echo "$out"
+          [ "$code" -eq 1 ] && echo "$out" | grep -q "Configuración inválida"

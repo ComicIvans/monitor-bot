@@ -1,0 +1,10 @@
+node_modules
+.env
+.git
+.github
+data
+logs
+test
+monitor_db.json*
+monitors.json*
+*.log

@@ -1,129 +1,115 @@
-require('dotenv').config();
-const { Telegraf } = require('telegraf');
-const axios = require('axios');
-const fs = require('fs');
 const path = require('path');
-const https = require('https');
+// Explícito: dotenv 18 también lee DOTENV_QUIET/DOTENV_OVERRIDE del entorno; así no dependemos de ellos.
+require('dotenv').config({ path: path.join(__dirname, '.env'), quiet: true, override: false });
 
-// --- CONFIG ---
-const bot = new Telegraf(process.env.BOT_TOKEN);
-const ADMIN_ID = parseInt(process.env.ADMIN_ID);
-const INTERVAL = parseInt(process.env.CHECK_INTERVAL) || 60000;
-const URLS = process.env.URLS.split(',').map(u => u.trim()).filter(u => u);
-const DB_FILE = path.join(__dirname, 'monitor_db.json');
-const VERBOSE = process.env.VERBOSE === 'true'; // Variable para activar logs
+const { loadConfig } = require('./src/config');
+const { createLogger } = require('./src/logger');
+const { createChecker } = require('./src/checker');
+const { getCertificate } = require('./src/tlscheck');
+const { createStore } = require('./src/state');
+const { createMonitor } = require('./src/monitor');
+const { createTargetsController } = require('./src/targets');
+const { createBot } = require('./src/bot');
+const { formatDuration } = require('./src/format');
 
-// --- CLIENTE HTTP ---
-const client = axios.create({
-    timeout: 10000,
-    httpsAgent: new https.Agent({ keepAlive: true }),
-    validateStatus: () => true, 
-    headers: { 'User-Agent': 'MonitorBot/1.0' }
+let config;
+try {
+    config = loadConfig();
+} catch (err) {
+    console.error(`❌ ${err.message}\nRevisa el fichero .env (tienes un ejemplo en .env.example).`);
+    process.exit(1);
+}
+
+const log = createLogger({ verbose: config.verbose });
+config.warnings.forEach((w) => log.warn(w));
+
+process.on('unhandledRejection', (err) => log.error('Promesa rechazada sin capturar:', err));
+process.on('uncaughtException', (err) => {
+    log.error('Excepción no capturada, saliendo para que PM2 reinicie:', err);
+    process.exit(1);
 });
 
-// --- PERSISTENCIA ---
-const loadState = () => {
-    try {
-        if (fs.existsSync(DB_FILE)) return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-    } catch { return {}; }
-    return {};
-};
-
-const saveState = (data) => {
-    try { fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2)); } catch (e) { console.error('Error DB:', e.message); }
-};
-
-// --- MIDDLEWARE ---
-bot.use(async (ctx, next) => {
-    if (ctx.from && ctx.from.id === ADMIN_ID) return next();
+const check = createChecker({ timeout: config.timeout });
+const telegram = createBot({
+    token: config.botToken,
+    adminIds: config.adminIds,
+    log,
+    getMonitor: () => monitor,
+    getTargetsController: () => targetsController,
+    telegramOptions: config.telegramApiRoot ? { apiRoot: config.telegramApiRoot } : undefined,
+});
+const monitor = createMonitor({
+    targets: config.targets,
+    recipients: config.recipients,
+    check,
+    getCertificate,
+    notify: telegram.send,
+    store: createStore(config.dbFile, log),
+    failThreshold: config.failThreshold,
+    tlsWarnDays: config.tlsWarnDays,
+    log,
+});
+const targetsController = createTargetsController({
+    file: config.monitorsFile,
+    monitor,
+    source: config.targetsSource,
+    log,
 });
 
-bot.start((ctx) => ctx.reply('🤖 Monitor Online.'));
+let timer = null;
+let stopping = false;
 
-// --- LÓGICA CORE ---
-const checkUrl = async (url) => {
-    try {
-        const res = await client.get(url);
-        return res.status >= 200 && res.status < 300;
-    } catch (e) {
-        return false;
+const heartbeat = async () => {
+    if (!config.heartbeatUrl) return;
+    // Si hace tiempo que no se pueden entregar alertas, el bot no está "sano": no damos señal
+    // de vida para que el servicio de heartbeat avise.
+    const stale = monitor.oldestPendingAge();
+    if (stale > 3 * config.interval) {
+        log.warn(`Heartbeat omitido: hay alertas sin entregar desde hace ${formatDuration(stale)}.`);
+        return;
     }
+    const r = await check(config.heartbeatUrl);
+    if (!r.ok) log.warn(`Heartbeat fallido: ${r.error}`);
 };
 
-let isScanning = false;
-
-const runChecks = async () => {
-    if (isScanning) return;
-    isScanning = true;
-    
-    // Log condicional
-    if (VERBOSE) console.log('--- 🔄 Iniciando ciclo de comprobación ---');
-
+const tick = async () => {
     try {
-        let currentState = loadState();
-        let stateChanged = false;
-
-        for (const url of URLS) {
-            const isUp = await checkUrl(url);
-            const prevStatus = currentState[url];
-
-            // Log condicional por URL
-            if (VERBOSE) console.log(` > ${url}: ${isUp ? 'ONLINE' : 'OFFLINE'} (DB: ${prevStatus})`);
-
-            if (prevStatus !== isUp) {
-                currentState[url] = isUp;
-                stateChanged = true;
-
-                // Log de CAMBIO siempre visible (es importante)
-                console.log(`⚠️ CAMBIO DETECTADO: ${url} -> ${isUp ? 'ON' : 'OFF'}`);
-
-                if (prevStatus !== undefined) {
-                    const emoji = isUp ? '🟢' : '🔴';
-                    const msg = `${emoji} **Cambio de Estado**\n${url}\nEstado: ${isUp ? 'ONLINE' : 'OFFLINE'}`;
-                    await bot.telegram.sendMessage(ADMIN_ID, msg).catch(e => console.error('Error TG:', e.message));
-                }
-            }
-        }
-
-        if (stateChanged) {
-            saveState(currentState);
-            if (VERBOSE) console.log('💾 Cambios guardados.');
-        }
-
+        await monitor.runCycle();
+        await heartbeat();
     } catch (err) {
-        console.error('❌ Error en ciclo:', err.message);
-    } finally {
-        isScanning = false;
+        log.error('Error en el ciclo:', err);
     }
+    if (!stopping) timer = setTimeout(tick, config.interval);
 };
 
-// --- COMANDOS ---
-bot.command('status', async (ctx) => {
-    const msg = await ctx.reply('⏳ Comprobando...');
-    let report = '📊 **Estado Actual:**\n\n';
-    let currentState = loadState();
-    let needsSave = false;
+const main = async () => {
+    await monitor.init();
+    const tls = config.tlsWarnDays.length ? `aviso TLS a ${config.tlsWarnDays.join('/')} días` : 'aviso TLS desactivado';
+    log.info(`Monitor iniciado: ${config.targets.length} URL(s) de ${config.targetsSource} cada ${formatDuration(config.interval)}, `
+        + `alerta tras ${config.failThreshold} fallo(s) seguidos, ${tls}, ${config.recipients.length} destinatario(s). `
+        + `Verbose: ${config.verbose}`);
+    telegram.start();
+    monitor.broadcast(`🚀 <b>Monitor iniciado</b>\nVigilando ${config.targets.length} URL(s) cada ${formatDuration(config.interval)}.`)
+        .then((ok) => { if (!ok) log.warn('El aviso de arranque no llegó a todos los chats (no se reintenta).'); })
+        .catch((err) => log.error('No se pudo enviar el aviso de arranque:', err.message));
+    await tick();
+};
 
-    for (const url of URLS) {
-        const isUp = await checkUrl(url);
-        if (currentState[url] !== isUp) {
-            currentState[url] = isUp;
-            needsSave = true;
-        }
-        report += `${isUp ? '🟢' : '🔴'} ${url}\n`;
-    }
+const shutdown = async (signal) => {
+    if (stopping) return;
+    stopping = true;
+    log.info(`Recibido ${signal}, cerrando...`);
+    clearTimeout(timer);
+    telegram.stop(signal);
+    // Deja terminar el ciclo en curso (como mucho 5 s) para no perder alertas ni estado.
+    await Promise.race([monitor.idle(), new Promise((r) => setTimeout(r, 5000))]);
+    process.exit(0);
+};
 
-    if (needsSave) saveState(currentState);
-    ctx.telegram.editMessageText(ctx.chat.id, msg.message_id, null, report).catch(()=>{});
+process.once('SIGINT', () => shutdown('SIGINT'));
+process.once('SIGTERM', () => shutdown('SIGTERM'));
+
+main().catch((err) => {
+    log.error('Error al arrancar:', err);
+    process.exit(1);
 });
-
-// --- LANZAMIENTO ---
-bot.launch().catch(err => console.error('⚠️ Telegram no conecta (monitor activo):', err.message));
-
-console.log(`🚀 Monitor iniciado. Intervalo: ${INTERVAL}ms | Verbose: ${VERBOSE}`);
-runChecks();
-setInterval(runChecks, INTERVAL);
-
-// Stop
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));

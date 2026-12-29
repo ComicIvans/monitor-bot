@@ -10,6 +10,7 @@ const { createStore } = require('./src/state');
 const { createMonitor } = require('./src/monitor');
 const { createTargetsController } = require('./src/targets');
 const { createBot } = require('./src/bot');
+const { createNotifyServer } = require('./src/notifyServer');
 const { formatDuration } = require('./src/format');
 
 let config;
@@ -56,8 +57,27 @@ const targetsController = createTargetsController({
     log,
 });
 
+const notifyServer = config.notifyPort ? createNotifyServer({
+    port: config.notifyPort,
+    token: config.notifyToken,
+    adminIds: config.adminIds,
+    send: telegram.send,
+    log,
+}) : null;
+
 let timer = null;
 let stopping = false;
+
+/** El receptor es un extra: si no puede arrancar (p. ej. puerto ocupado), se sigue monitorizando. */
+const startNotifyServer = async () => {
+    if (!notifyServer) return;
+    try {
+        const { address, port } = await notifyServer.start();
+        log.info(`Receptor de notificaciones locales en http://${address}:${port}/notify.`);
+    } catch (err) {
+        log.error(`No se pudo arrancar el receptor de notificaciones locales (${err.message}); la monitorización sigue activa.`);
+    }
+};
 
 const heartbeat = async () => {
     if (!config.heartbeatUrl) return;
@@ -89,6 +109,7 @@ const main = async () => {
         + `alerta tras ${config.failThreshold} fallo(s) seguidos, ${tls}, ${config.recipients.length} destinatario(s). `
         + `Verbose: ${config.verbose}`);
     telegram.start();
+    await startNotifyServer();
     monitor.broadcast(`🚀 <b>Monitor iniciado</b>\nVigilando ${config.targets.length} URL(s) cada ${formatDuration(config.interval)}.`)
         .then((ok) => { if (!ok) log.warn('El aviso de arranque no llegó a todos los chats (no se reintenta).'); })
         .catch((err) => log.error('No se pudo enviar el aviso de arranque:', err.message));
@@ -101,8 +122,12 @@ const shutdown = async (signal) => {
     log.info(`Recibido ${signal}, cerrando...`);
     clearTimeout(timer);
     telegram.stop(signal);
-    // Deja terminar el ciclo en curso (como mucho 5 s) para no perder alertas ni estado.
-    await Promise.race([monitor.idle(), new Promise((r) => setTimeout(r, 5000))]);
+    // Deja terminar el ciclo en curso y las notificaciones locales aceptadas (como mucho 5 s)
+    // para no perder alertas ni estado.
+    await Promise.race([
+        Promise.allSettled([monitor.idle(), notifyServer?.close()]),
+        new Promise((r) => setTimeout(r, 5000)),
+    ]);
     process.exit(0);
 };
 

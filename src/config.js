@@ -11,6 +11,7 @@ const DEFAULTS = {
 };
 const DEFAULT_TLS_WARN_DAYS = [14, 3];
 const MIN_INTERVAL = 5000;
+const MIN_NOTIFY_TOKEN = 32;
 
 const parseIntStrict = (value) => (/^-?\d+$/.test(String(value).trim()) ? Number(value) : NaN);
 const splitList = (value) => String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -85,6 +86,29 @@ function loadConfig(env = process.env) {
     const heartbeatUrl = urlOption('HEARTBEAT_URL');
     const telegramApiRoot = urlOption('TELEGRAM_API_ROOT');
 
+    // Receptor local de notificaciones: desactivado salvo que se indique NOTIFY_PORT.
+    // El token nunca se incluye en los mensajes de error.
+    const rawNotifyPort = (env.NOTIFY_PORT || '').trim();
+    const rawNotifyToken = (env.NOTIFY_TOKEN || '').trim();
+    let notifyPort = null;
+    let notifyToken = null;
+    if (rawNotifyPort) {
+        notifyPort = parseIntStrict(rawNotifyPort);
+        if (!(notifyPort >= 1024 && notifyPort <= 65535)) {
+            errors.push(`NOTIFY_PORT debe ser un entero entre 1024 y 65535 (valor actual: "${env.NOTIFY_PORT}").`);
+        }
+        notifyToken = rawNotifyToken;
+        if (!notifyToken) {
+            errors.push('NOTIFY_TOKEN falta: es obligatorio si se define NOTIFY_PORT.');
+        } else if (notifyToken.length < MIN_NOTIFY_TOKEN) {
+            errors.push(`NOTIFY_TOKEN debe tener al menos ${MIN_NOTIFY_TOKEN} caracteres.`);
+        } else if (!/^[\x21-\x7e]+$/.test(notifyToken)) {
+            errors.push('NOTIFY_TOKEN solo puede contener caracteres ASCII imprimibles, sin espacios (viaja en una cabecera HTTP).');
+        }
+    } else if (rawNotifyToken) {
+        warnings.push('NOTIFY_TOKEN se ignora: falta NOTIFY_PORT, así que el receptor de notificaciones locales está desactivado.');
+    }
+
     const dataDir = path.resolve(ROOT, (env.DATA_DIR || '').trim() || '.');
     const monitorsFile = path.resolve(dataDir, (env.MONITORS_FILE || '').trim() || 'monitors.json');
     for (const dir of new Set([dataDir, path.dirname(monitorsFile)])) {
@@ -136,6 +160,8 @@ function loadConfig(env = process.env) {
         tlsWarnDays,
         heartbeatUrl,
         telegramApiRoot,
+        notifyPort,
+        notifyToken,
         verbose: env.VERBOSE === 'true',
         dataDir,
         dbFile: path.join(dataDir, 'monitor_db.json'),

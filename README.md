@@ -16,6 +16,7 @@ Bot de Telegram en Node.js que monitoriza el estado (uptime) de una lista de sit
 * **Resiliencia:** cada comprobación tiene un límite de tiempo total y no descarga el cuerpo de la respuesta (salvo para buscar la palabra clave, como mucho 1 MB), así que ni un endpoint lento ni uno enorme pueden bloquear el monitor. Si Telegram se cae, el bot se reconecta solo.
 * **Configuración validada:** si falta algo o tiene un valor incorrecto, el bot no arranca y explica qué falla.
 * **Heartbeat opcional:** llama a una URL (p. ej. [healthchecks.io](https://healthchecks.io)) tras cada ciclo para que te enteres si el propio bot deja de funcionar. También deja de llamarla si hay alertas sin poder entregarse durante más de 3 ciclos.
+* **Notificaciones locales (opcional):** otros servicios de la misma máquina pueden enviar avisos a los administradores por HTTP, solo en loopback y con token.
 * **Seguridad:** solo responde a los administradores y solo en chat privado. Las credenciales incluidas en las URLs (`usuario:contraseña@`) no aparecen en mensajes ni logs.
 
 ## 📋 Requisitos
@@ -53,6 +54,8 @@ pnpm 11+ no instala paquetes publicados hace menos de un día (`minimumReleaseAg
     | `DATA_DIR` | No | carpeta del proyecto | Dónde se guardan `monitor_db.json` y `monitors.json`. |
     | `HEARTBEAT_URL` | No | | URL a la que se hace una petición tras cada ciclo. |
     | `TELEGRAM_API_ROOT` | No | `https://api.telegram.org` | Servidor Bot API propio, si usas uno. |
+    | `NOTIFY_PORT` | No | | Puerto (`1024`-`65535`) del [receptor de notificaciones locales](#-notificaciones-locales). Vacío = desactivado. |
+    | `NOTIFY_TOKEN` | Sí, si hay `NOTIFY_PORT` | | Token que deben enviar los servicios locales: mínimo 32 caracteres ASCII, sin espacios. Sin `NOTIFY_PORT` se ignora con un aviso en el log. |
     | `VERBOSE` | No | `false` | `true` para ver el detalle de cada comprobación en el log. |
 
     Por defecto, una URL se considera **online** si responde con un código 2xx (tras seguir hasta 5 redirecciones). Cualquier otro código, incluidos 401 y 403, cuenta como caída, salvo que indiques otros en `expectStatus`.
@@ -150,6 +153,34 @@ Si prefieres una carpeta del servidor en lugar del volumen, cambia `monitor-data
 
 Al arrancar, el bot envía un mensaje «Monitor iniciado». Si una URL ya está caída en la primera comprobación, también se avisa.
 
+## 📨 Notificaciones locales
+
+Con `NOTIFY_PORT` y `NOTIFY_TOKEN` definidos, el bot acepta avisos de otros servicios de la misma máquina y los reenvía en privado a los administradores (`ADMIN_IDS`), nunca a `ALERT_CHAT_IDS`. Escucha siempre en `127.0.0.1` y no se puede cambiar.
+
+```bash
+openssl rand -hex 32   # para generar NOTIFY_TOKEN
+curl -X POST http://127.0.0.1:8787/notify \
+  -H "Authorization: Bearer $NOTIFY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Copia de seguridad terminada"}'
+```
+
+`text` es texto plano (el HTML se escapa) de hasta 500 caracteres y el cuerpo no puede pasar de 4096 bytes. Los errores se devuelven como `{"error":"..."}`:
+
+| Código | Significado |
+| --- | --- |
+| `202` | Aceptado y en cola. No garantiza la entrega. |
+| `400` | JSON no válido, o `text` ausente, vacío o demasiado largo. |
+| `401` | Token ausente o incorrecto. |
+| `404` / `405` | Ruta distinta de `/notify` / método distinto de `POST`. |
+| `413` / `415` | Cuerpo demasiado grande / `Content-Type` distinto de `application/json`. |
+| `429` | Cola llena (32 avisos): reintenta más tarde. |
+| `503` | El bot se está cerrando. |
+
+La cola está en memoria: si Telegram falla, cada aviso se reintenta un par de veces y después se descarta con un error en el log. Al cerrar, el bot espera unos segundos a entregar los pendientes. Si el puerto está ocupado, lo indica en el log y sigue monitorizando sin el receptor.
+
+En Docker, `127.0.0.1` es el del propio contenedor, así que el receptor no es accesible desde el servidor ni publicando el puerto. En Linux puedes usar `network_mode: host`.
+
 ## 📂 Estructura
 
 * `index.js`: punto de entrada (arranque, ciclo periódico y apagado limpio).
@@ -160,6 +191,7 @@ Al arrancar, el bot envía un mensaje «Monitor iniciado». Si una URL ya está 
 * `src/monitor.js`: lógica de estados, umbral de fallos, avisos de certificado y alertas pendientes.
 * `src/state.js` y `src/fsutil.js`: persistencia en `monitor_db.json`.
 * `src/bot.js`: comandos de Telegram y reconexión.
+* `src/notifyServer.js`: receptor HTTP de notificaciones locales.
 * `src/format.js`: textos de alertas e informes.
 * `test/`: tests (`pnpm test`).
 * `monitor_db.json`: estado persistente (autogenerado). Si lo borras, el bot vuelve a empezar desde cero: no avisará de las URLs que estén online y sí de las que estén caídas.

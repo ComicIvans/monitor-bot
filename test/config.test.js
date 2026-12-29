@@ -109,3 +109,51 @@ test('monitors.json inválido impide arrancar con un error claro', () => {
         return true;
     });
 });
+
+test('NOTIFY_PORT y NOTIFY_TOKEN: receptor desactivado por defecto', () => {
+    for (const env of [base(), { ...base(), NOTIFY_PORT: ' ', NOTIFY_TOKEN: '' }]) {
+        const c = loadConfig(env);
+        assert.strictEqual(c.notifyPort, null);
+        assert.strictEqual(c.notifyToken, null);
+        assert.deepStrictEqual(c.warnings, []);
+    }
+});
+
+test('NOTIFY_PORT y NOTIFY_TOKEN válidos (con espacios alrededor)', () => {
+    const token = 'x'.repeat(32);
+    const c = loadConfig({ ...base(), NOTIFY_PORT: ' 8787 ', NOTIFY_TOKEN: `  ${token} ` });
+    assert.strictEqual(c.notifyPort, 8787);
+    assert.strictEqual(c.notifyToken, token);
+    for (const port of ['1024', '65535']) {
+        assert.strictEqual(loadConfig({ ...base(), NOTIFY_PORT: port, NOTIFY_TOKEN: token }).notifyPort, Number(port));
+    }
+});
+
+test('NOTIFY_PORT fuera de rango o que no es un entero', () => {
+    for (const port of ['0', '80', '1023', '65536', '-8787', '8787.5', '8787x', '0x2253', '1e4']) {
+        assert.throws(() => loadConfig({ ...base(), NOTIFY_PORT: port, NOTIFY_TOKEN: 'x'.repeat(32) }), /NOTIFY_PORT debe ser/, port);
+    }
+});
+
+test('NOTIFY_TOKEN ausente, corto o no apto para una cabecera, sin mostrarlo', () => {
+    const load = (token) => () => loadConfig({ ...base(), NOTIFY_PORT: '8787', NOTIFY_TOKEN: token });
+    assert.throws(load(undefined), /NOTIFY_TOKEN falta/);
+    assert.throws(load('   '), /NOTIFY_TOKEN falta/);
+    for (const token of [` ${'s'.repeat(31)} `, `${'s'.repeat(20)} ${'s'.repeat(20)}`, 'ñ'.repeat(40)]) {
+        assert.throws(load(token), (err) => {
+            assert.match(err.message, /NOTIFY_TOKEN/);
+            assert.ok(!err.message.includes(token.trim()));
+            return true;
+        });
+    }
+});
+
+test('NOTIFY_TOKEN sin NOTIFY_PORT se ignora con un aviso que no lo muestra', () => {
+    const token = 's'.repeat(40);
+    const c = loadConfig({ ...base(), NOTIFY_TOKEN: token });
+    assert.strictEqual(c.notifyPort, null);
+    assert.strictEqual(c.notifyToken, null);
+    assert.strictEqual(c.warnings.length, 1);
+    assert.match(c.warnings[0], /NOTIFY_TOKEN se ignora/);
+    assert.ok(!c.warnings[0].includes(token));
+});
